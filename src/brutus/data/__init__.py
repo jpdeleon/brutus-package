@@ -21,6 +21,9 @@ from .download import (
 # Import data loading functions
 from .loader import find_nn_file, load_models, load_offsets
 
+# Import catalog query functions
+from .query import query_photometry, save_photometry
+
 __all__ = [
     # Data downloading
     "fetch_isos",
@@ -33,4 +36,7 @@ __all__ = [
     "find_nn_file",
     "load_models",
     "load_offsets",
+    # Catalog queries
+    "query_photometry",
+    "save_photometry",
 ]
