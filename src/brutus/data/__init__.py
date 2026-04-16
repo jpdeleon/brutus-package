@@ -22,7 +22,7 @@ from .download import (
 from .loader import find_nn_file, load_models, load_offsets
 
 # Import catalog query functions
-from .query import query_photometry, save_photometry
+from .query import query_photometry, query_photometry_multi, save_photometry
 
 __all__ = [
     # Data downloading
@@ -38,5 +38,6 @@ __all__ = [
     "load_offsets",
     # Catalog queries
     "query_photometry",
+    "query_photometry_multi",
     "save_photometry",
 ]

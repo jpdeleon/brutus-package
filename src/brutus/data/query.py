@@ -45,6 +45,7 @@ from . import filters as brutus_filters
 
 __all__ = [
     "query_photometry",
+    "query_photometry_multi",
     "save_photometry",
     "SUPPORTED_GROUPS",
 ]
@@ -151,6 +152,17 @@ _CATALOGS = {
 
 SUPPORTED_GROUPS = list(_CATALOGS.keys())
 """Supported filter-group names for :func:`query_photometry`."""
+
+# XMatch catalog identifiers (prefixed with "vizier:" for the CDS XMatch
+# service).  These mirror _CATALOGS but use the format expected by
+# ``astroquery.xmatch.XMatch.query()``.
+_XMATCH_CATALOGS = {
+    "ps": "vizier:II/349/ps1",
+    "tmass": "vizier:II/246/out",
+    "wise": "vizier:II/328/allwise",
+    "sdss": "vizier:V/154/sdss16",
+    "tycho": "vizier:I/259/tyc2",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -396,6 +408,254 @@ def query_photometry(
             print(
                 f"    {b_mag:>20s}: "
                 f"{n_valid:5d}/{n_primary} ({100*n_valid/n_primary:.0f}%)"
+            )
+
+    return result
+
+
+def query_photometry_multi(
+    source_ids,
+    groups=None,
+    crossmatch_radius=2.0,
+    batch_size=5000,
+):
+    """Query photometric catalogs for a list of Gaia DR2 source IDs.
+
+    This function is designed for querying specific stars (e.g. confirmed
+    cluster members) rather than all sources in a region.  It uses:
+
+    - **Vizier** to fetch Gaia DR2 data in spatial batches, filtering to
+      the requested source IDs locally.
+    - **CDS XMatch** to cross-match the Gaia positions against secondary
+      catalogs in a single server-side call per catalog.
+
+    Both services handle rate limiting internally and avoid overloading
+    any single endpoint.
+
+    Parameters
+    ----------
+    source_ids : array-like of int
+        Gaia DR2 ``source_id`` values.
+    groups : list of str, optional
+        Which filter groups to query.  Must be a subset of
+        :data:`SUPPORTED_GROUPS`.  Default is
+        ``['gaia', 'ps', 'tmass']``.
+    crossmatch_radius : float or `~astropy.units.Quantity`, optional
+        Maximum separation for cross-matching secondary catalogs.
+        If a plain float, interpreted as arcseconds.  Default is ``2.0``.
+    batch_size : int, optional
+        Number of source IDs to process per Vizier spatial query.
+        Default is ``5000``.
+
+    Returns
+    -------
+    table : `~astropy.table.Table`
+        Unified table with one row per matched Gaia source, in the same
+        format as :func:`query_photometry`.
+
+    Raises
+    ------
+    ValueError
+        If no Gaia sources are found for the given IDs, or if an
+        unsupported group name is given.
+    ImportError
+        If ``astroquery`` is not installed.
+    """
+    try:
+        from astroquery.vizier import Vizier  # noqa: F401
+        from astroquery.xmatch import XMatch
+    except ImportError:
+        raise ImportError(
+            "astroquery is required for query_photometry_multi. "
+            "Install it with: pip install astroquery"
+        )
+
+    if groups is None:
+        groups = ["gaia", "ps", "tmass"]
+    bad = set(groups) - set(SUPPORTED_GROUPS)
+    if bad:
+        raise ValueError(
+            f"Unsupported group(s): {bad}. "
+            f"Supported: {SUPPORTED_GROUPS}"
+        )
+    if "gaia" not in groups:
+        groups = ["gaia"] + list(groups)
+    if not isinstance(crossmatch_radius, u.Quantity):
+        crossmatch_radius = crossmatch_radius * u.arcsec
+
+    source_ids = np.asarray(source_ids, dtype=np.int64)
+    id_set = set(source_ids)
+    n_requested = len(source_ids)
+
+    # ------------------------------------------------------------------
+    # Step 1: Fetch Gaia DR2 data via Vizier in spatial batches
+    # ------------------------------------------------------------------
+    # Strategy: Gaia source_ids encode a HEALPix index, so nearby IDs
+    # are near each other on the sky.  We sort by source_id, split into
+    # batches, query the bounding circle of each batch, and filter to
+    # the requested IDs locally.
+    sorted_ids = np.sort(source_ids)
+    gaia_cfg = _CATALOGS["gaia"]
+    gaia_tables = []
+
+    for start in range(0, len(sorted_ids), batch_size):
+        batch_ids = sorted_ids[start : start + batch_size]
+        batch_set = set(batch_ids)
+
+        # We need sky positions to query Vizier.  Use the first ID in the
+        # batch to do an initial small query, then expand the radius.
+        # A more robust approach: query a generous region and filter.
+        # For Gaia DR2, source_id bits 35-62 encode HEALPix level-12.
+        # We extract approximate positions from the HEALPix index.
+        try:
+            import healpy as hp
+
+            hpx_indices = batch_ids >> 35
+            nside = 2**12
+            ra_approx, dec_approx = hp.pix2ang(
+                nside, hpx_indices, nest=True, lonlat=True
+            )
+        except (ImportError, Exception):
+            # Fallback: query first source to get approximate position
+            v = Vizier(columns=["Source", "RA_ICRS", "DE_ICRS"], row_limit=1)
+            # Search the whole sky for this specific source
+            result = v.query_constraints(
+                catalog=gaia_cfg["vizier_id"],
+                Source=str(batch_ids[0]),
+            )
+            if result is None or len(result) == 0:
+                continue
+            ra_approx = np.array([result[0]["RA_ICRS"][0]])
+            dec_approx = np.array([result[0]["DE_ICRS"][0]])
+
+        # Compute bounding circle for this batch
+        coords_approx = SkyCoord(ra_approx, dec_approx, unit="deg")
+        centre = SkyCoord(
+            np.mean(ra_approx), np.mean(dec_approx), unit="deg"
+        )
+        if len(coords_approx) > 1:
+            seps = centre.separation(coords_approx)
+            # Add generous padding (0.1 deg) to account for HEALPix
+            # approximation error
+            search_radius = seps.max() + 0.1 * u.deg
+        else:
+            search_radius = 0.1 * u.deg
+
+        raw = _query_vizier(
+            gaia_cfg["vizier_id"],
+            centre,
+            search_radius,
+            gaia_cfg["vizier_columns"],
+        )
+        if raw is None or len(raw) == 0:
+            continue
+
+        # Filter to requested source IDs
+        source_col = np.array(raw["Source"], dtype=np.int64)
+        keep = np.array([s in batch_set for s in source_col])
+        if np.sum(keep) == 0:
+            continue
+        gaia_tables.append(raw[keep])
+
+    if not gaia_tables:
+        raise ValueError(
+            f"No Gaia DR2 sources found for {n_requested} source IDs"
+        )
+
+    from astropy.table import vstack as table_vstack
+
+    gaia_raw = table_vstack(gaia_tables)
+
+    # Deduplicate (a source may appear in overlapping batches)
+    source_col = np.array(gaia_raw["Source"], dtype=np.int64)
+    _, unique_idx = np.unique(source_col, return_index=True)
+    gaia_raw = gaia_raw[np.sort(unique_idx)]
+
+    # Build primary table
+    primary = _extract_extras(gaia_raw, gaia_cfg["extra_map"])
+    primary_phot = _extract_photometry(gaia_raw, gaia_cfg["photo_map"])
+    result = hstack([primary, primary_phot])
+
+    # Add Galactic coordinates
+    primary_coords = SkyCoord(
+        gaia_raw[gaia_cfg["ra_col"]],
+        gaia_raw[gaia_cfg["dec_col"]],
+        unit=(u.deg, u.deg),
+    )
+    galactic = primary_coords.galactic
+    result["l"] = galactic.l.deg
+    result["b"] = galactic.b.deg
+
+    n_found = len(result)
+
+    # ------------------------------------------------------------------
+    # Step 2: Cross-match secondary catalogs via CDS XMatch
+    # ------------------------------------------------------------------
+    # Build a lightweight table with (ra, dec, _idx) for XMatch upload
+    xmatch_input = Table(
+        {
+            "ra": np.array(result["ra"], dtype=np.float64),
+            "dec": np.array(result["dec"], dtype=np.float64),
+            "_idx": np.arange(n_found),
+        }
+    )
+
+    for group in groups:
+        if group == "gaia":
+            continue
+        cfg = _CATALOGS[group]
+        xcat = _XMATCH_CATALOGS.get(group)
+        if xcat is None:
+            continue
+
+        try:
+            xresult = XMatch.query(
+                cat1=xmatch_input,
+                cat2=xcat,
+                max_distance=crossmatch_radius,
+                colRA1="ra",
+                colDec1="dec",
+            )
+        except Exception:
+            xresult = None
+
+        if xresult is None or len(xresult) == 0:
+            # No matches — fill with NaN columns
+            for viz_mag, (b_mag, viz_err, b_err) in cfg["photo_map"].items():
+                result[b_mag] = np.full(n_found, np.nan)
+                result[b_err] = np.full(n_found, np.nan)
+            continue
+
+        # XMatch may return multiple matches per input source.
+        # Keep only the closest match (smallest angDist) for each _idx.
+        xresult.sort("angDist")
+        _, first_idx = np.unique(xresult["_idx"], return_index=True)
+        xresult = xresult[first_idx]
+
+        # Extract photometry and align to primary table
+        sec_phot = _extract_photometry(xresult, cfg["photo_map"])
+        xmatch_idx = np.array(xresult["_idx"])
+
+        for colname in sec_phot.colnames:
+            col_data = np.full(n_found, np.nan)
+            col_data[xmatch_idx] = sec_phot[colname]
+            result[colname] = col_data
+
+    # ------------------------------------------------------------------
+    # Summary
+    # ------------------------------------------------------------------
+    n_phot_cols = sum(len(_CATALOGS[g]["photo_map"]) for g in groups)
+    print(
+        f"Queried {n_found} of {n_requested} Gaia DR2 source IDs"
+    )
+    print(f"  Catalogs: {', '.join(groups)} ({n_phot_cols} filters)")
+    for group in groups:
+        cfg = _CATALOGS[group]
+        for viz_mag, (b_mag, viz_err, b_err) in cfg["photo_map"].items():
+            n_valid = np.sum(np.isfinite(result[b_mag]))
+            print(
+                f"    {b_mag:>20s}: "
+                f"{n_valid:5d}/{n_found} ({100 * n_valid / n_found:.0f}%)"
             )
 
     return result
